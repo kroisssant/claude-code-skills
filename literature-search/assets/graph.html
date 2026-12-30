@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper graph</title>
+<style>
+:root { color-scheme: light; --page:#f7f7f6; --surface:#ffffff; --ink:#191919; --ink2:#666666; --line:#e2e2e0;
+  --review:#257de0; --study:#f47230; --lead:#00b894; --retracted:#dc3c3d; }
+@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --page:#111111; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c; --line:#333333;
+  --review:#338ced; --study:#e76624; --lead:#00a888; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--page); color:var(--ink); font:15px/1.45 system-ui, sans-serif; }
+header { padding:16px 20px 8px; }
+h1 { font-size:20px; line-height:1.3; margin:0 0 4px; font-weight:650; max-width:75ch; }
+header p { margin:0; color:var(--ink2); max-width:95ch; }
+#controls { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; padding:8px 20px 12px; }
+#controls label { display:flex; gap:6px; align-items:center; }
+input[type=search], select, button { font:inherit; color:inherit; background:var(--surface); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
+input[type=search] { width:min(260px, 100%); }
+button { cursor:pointer; }
+#key { display:flex; flex-wrap:wrap; gap:4px 16px; padding:0 20px 10px; color:var(--ink2); font-size:13px; }
+#key span { display:inline-flex; gap:6px; align-items:center; }
+main { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:12px; padding:0 20px 20px; align-items:start; }
+#view, #detail { background:var(--surface); border:1px solid var(--line); border-radius:8px; }
+#view { overflow:auto; max-height:calc(100vh - 190px); min-height:380px; }
+#detail { padding:16px; max-height:calc(100vh - 190px); overflow:auto; overflow-wrap:anywhere; }
+#detail h2 { font-size:17px; line-height:1.3; margin:0 0 6px; }
+#detail h3 { font-size:13px; margin:16px 0 4px; color:var(--ink2); font-weight:600; }
+#detail p { margin:0 0 6px; }
+#detail blockquote { margin:0; padding-left:12px; border-left:2px solid var(--line); }
+#detail ul { list-style:none; margin:0; padding:0; }
+#detail li button { border:0; background:none; padding:4px 0; text-align:left; width:100%; }
+#detail li button:hover { text-decoration:underline; }
+a { color:var(--review); }
+.quiet { color:var(--ink2); }
+svg { display:block; }
+svg text { fill:var(--ink2); font:12px system-ui, sans-serif; }
+svg text.name { fill:var(--ink); paint-order:stroke; stroke:var(--surface); stroke-width:4px; stroke-linejoin:round; pointer-events:none; }
+.grid { stroke:var(--line); }
+.link { stroke:var(--ink2); stroke-width:1; fill:none; opacity:.13; }
+.link.on { opacity:.75; stroke-width:1.5; }
+.node { cursor:pointer; outline:none; }
+.node .mark { stroke-width:2; }
+.node.dim { opacity:.15; }
+.node:focus-visible .hit, .node.chosen .hit { stroke:var(--ink); stroke-width:2; }
+.hit { fill:transparent; }
+.ring { fill:none; stroke:var(--ink); stroke-width:1.5; }
+table { border-collapse:collapse; width:100%; min-width:760px; }
+th, td { text-align:left; vertical-align:top; padding:8px 10px; border-bottom:1px solid var(--line); }
+th { position:sticky; top:0; background:var(--surface); font-size:13px; color:var(--ink2); }
+td.n { text-align:right; font-variant-numeric:tabular-nums; }
+tr.pick { cursor:pointer; }
+tr.pick:hover td { background:var(--page); }
+#tip { position:fixed; pointer-events:none; background:var(--surface); border:1px solid var(--line); border-radius:6px; padding:8px 10px; max-width:320px; box-shadow:0 2px 8px #0003; font-size:13px; z-index:5; }
+[hidden] { display:none !important; }
+@media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); } #view, #detail { max-height:none; } #view { max-height:70vh; } }
+</style>
+</head>
+<body>
+<header><h1 id="question"></h1><p id="summary"></p></header>
+<div id="controls">
+  <label>Find <input id="find" type="search" placeholder="title, author, finding"></label>
+  <label>Relevance <select id="rel"><option value="3">Key only</option><option value="2" selected>Key and useful</option><option value="1">Also tangents</option></select></label>
+  <label>Source <select id="kind"><option value="">All</option><option value="review">Reviews</option><option value="study">Studies</option><option value="lead">Leads (not peer reviewed)</option><option value="retracted">Retracted</option></select></label>
+  <label><input id="read" type="checkbox"> Read in full only</label>
+  <button id="mode" type="button" aria-pressed="false">Show as table</button>
+</div>
+<div id="key"></div>
+<main><div id="view"></div><aside id="detail" aria-live="polite"></aside></main>
+<div id="tip" hidden></div>
+<script>
+const D = /*DATA*/null;
+const $ = id => document.getElementById(id), NS = "http://www.w3.org/2000/svg";
+const KIND = { review:"Review", study:"Study", lead:"Lead, not peer reviewed", retracted:"Retracted" };
+const REL = ["Off topic", "Tangent", "Useful", "Key"], READ = { none:"Not read", abstract:"Abstract read", full:"Read in full" };
+const N = D.nodes, cites = N.map(() => []), citedBy = N.map(() => []);
+D.links.forEach(([a, b]) => { cites[a].push(b); citedBy[b].push(a); });
+let chosen = null, table = false;
+
+function el(tag, props = {}, ...kids) { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }
+function svg(tag, attrs, parent) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.append(e); return e; }
+const who = n => ((n.authors[0] || "Unknown").split(" ").pop() + (n.authors.length > 1 ? " et al." : "")) + " " + (n.year || "n.d.");
+
+function mark(parent, n, r) {
+  const c = `var(--${n.kind})`, full = n.read === "full", a = { class:"mark", stroke:c, fill: full ? c : "var(--surface)" };
+  if (n.kind === "review") svg("rect", { ...a, x:-r, y:-r, width:2*r, height:2*r, rx:2 }, parent);
+  else if (n.kind === "study") svg("circle", { ...a, r }, parent);
+  else if (n.kind === "lead") svg("path", { ...a, d:`M0 ${-r*1.2}L${r*1.15} ${r*.85}H${-r*1.15}Z`, "stroke-linejoin":"round" }, parent);
+  else svg("path", { ...a, d:`M${-r} ${-r}L${r} ${r}M${r} ${-r}L${-r} ${r}`, "stroke-width":3 }, parent);
+}
+
+function visible() {
+  const q = $("find").value.trim().toLowerCase(), rel = +$("rel").value, kind = $("kind").value, read = $("read").checked;
+  return N.map((n, i) => i).filter(i => { const n = N[i];
+    return (n.rel >= rel || n.seed) && (!kind || n.kind === kind) && (!read || n.read === "full") &&
+      (!q || [n.title, n.authors.join(" "), n.finding, n.venue].join(" ").toLowerCase().includes(q)); });
+}
+
+// Across: year. Down: the more relevant, the closer to the middle. Size: citations.
+function drawGraph(ids) {
+  const box = $("view"); box.replaceChildren();
+  if (!ids.length) { box.append(el("p", { className:"quiet", style:"padding:20px", textContent:"No papers match these filters." })); return; }
+  const size = i => 5 + Math.min(9, 2.4 * Math.log10(1 + N[i].cited)), step = 32;
+  const years = ids.map(i => N[i].year).filter(Boolean), last = Math.max(...years, 0), columns = new Map();
+  ids.forEach(i => { const y = N[i].year || "n.d."; columns.set(y, [...(columns.get(y) || []), i]); });
+  const keys = [...columns.keys()].sort((a, b) => a === "n.d." ? -1 : b === "n.d." ? 1 : a - b);
+  const rows = Math.max(9, Math.min(17, Math.ceil(Math.sqrt(ids.length) * 1.1))), pos = {}, tall = Math.max(36, Math.min(60, (innerHeight - 240) / (rows + 1)));
+  let x = 40; const ticks = []; let before = null;
+  for (const y of keys) {
+    const gap = before && y !== "n.d." && before !== "n.d." ? Math.min(3, y - before - 1) : 0; x += gap * 10;
+    const list = columns.get(y).sort((a, b) => N[b].rel - N[a].rel || N[b].cited - N[a].cited), lanes = Math.ceil(list.length / rows);
+    list.forEach((i, k) => { const lane = Math.floor(k / lanes); pos[i] = [x + (k % lanes) * step, (lane % 2 ? 1 : -1) * Math.ceil(lane / 2) * tall]; });
+    ticks.push([y, x + (lanes - 1) * step / 2]); x += lanes * step + 10; before = y;
+  }
+  const h = (rows + 1) * tall + 30, w = Math.max(x + 55, box.clientWidth - 4), mid = (rows + 1) * tall / 2, extra = Math.max(0, (w - x - 55) / Math.max(1, keys.length));
+  const shift = {}; keys.forEach((y, k) => shift[y] = k * extra);
+  ids.forEach(i => { pos[i][0] += shift[N[i].year || "n.d."]; pos[i][1] += mid; });
+  const s = svg("svg", { width:w, height:h, viewBox:`0 0 ${w} ${h}`, role:"group", "aria-label":"Papers by year. Use the table view for a text version." }, box);
+  let lastTick = -99;
+  ticks.forEach(([y, tx]) => { tx += shift[y]; if (tx - lastTick < 40) return; lastTick = tx;
+    svg("line", { class:"grid", x1:tx, x2:tx, y1:10, y2:h - 26 }, s); svg("text", { x:tx, y:h - 8, "text-anchor":"middle" }, s).textContent = y; });
+  const shown = new Set(ids), lines = [];
+  D.links.forEach(([a, b]) => { if (!shown.has(a) || !shown.has(b)) return; const [x1, y1] = pos[a], [x2, y2] = pos[b], bend = Math.min(60, Math.abs(x1 - x2) / 4 + 10);
+    lines.push([a, b, svg("path", { class:"link", d:`M${x1} ${y1}Q${(x1 + x2) / 2} ${(y1 + y2) / 2 - bend} ${x2} ${y2}` }, s)]); });
+  const marks = {};
+  ids.forEach(i => { const n = N[i], r = size(i), g = svg("g", { class:"node", transform:`translate(${pos[i]})`, tabindex:0, role:"button", "aria-label":`${who(n)}: ${n.title}. ${KIND[n.kind]}` }, s);
+    svg("circle", { class:"hit", r:Math.max(15, r + 4) }, g); mark(g, n, r); if (n.seed) svg("circle", { class:"ring", r:r * 1.45 + 2 }, g);
+    marks[i] = g;
+    const over = e => { light(i); tip(n, e, g); }, out = () => { light(chosen); $("tip").hidden = true; };
+    g.addEventListener("pointerenter", over); g.addEventListener("pointerleave", out); g.addEventListener("focus", over); g.addEventListener("blur", out);
+    g.addEventListener("click", () => choose(i)); g.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choose(i); } }); });
+  // name the most important papers, skipping any label that would sit on another
+  const taken = [];
+  [...ids].sort((a, b) => N[b].seed - N[a].seed || N[b].rel - N[a].rel || N[b].cited - N[a].cited).slice(0, 80).forEach(i => {
+    const text = who(N[i]), tw = text.length * 6.6, tx = pos[i][0], ty = pos[i][1] + size(i) * (N[i].seed ? 1.45 : 1) + 15, b = [tx - tw / 2, ty - 11, tx + tw / 2, ty + 3];
+    if (b[0] < 2 || b[2] > w || taken.length > 24 || taken.some(t => b[0] < t[2] + 4 && b[2] > t[0] - 4 && b[1] < t[3] && b[3] > t[1]) ||
+      ids.some(j => j !== i && pos[j][0] + size(j) > b[0] && pos[j][0] - size(j) < b[2] && Math.abs(pos[j][1] - ty + 4) < size(j) + 6)) return;
+    taken.push(b); svg("text", { class:"name", x:tx, y:ty, "text-anchor":"middle" }, s).textContent = text; });
+  function light(i) { const on = i !== null && shown.has(i), near = on ? new Set([i, ...cites[i], ...citedBy[i]]) : null;
+    lines.forEach(([a, b, e]) => e.classList.toggle("on", on && (a === i || b === i)));
+    ids.forEach(j => { marks[j].classList.toggle("dim", on && !near.has(j)); marks[j].classList.toggle("chosen", j === chosen); }); }
+  box.light = light; light(chosen);
+}
+
+function tip(n, e, g) { const t = $("tip"); t.replaceChildren(el("strong", { textContent:who(n) }), el("div", { textContent:n.title }), el("div", { className:"quiet", textContent:`${KIND[n.kind]}. ${READ[n.read]}. Cited ${n.cited} times.` }));
+  t.hidden = false; const b = g.getBoundingClientRect(), left = Math.min(b.right + 8, innerWidth - t.offsetWidth - 8), top = Math.min(b.bottom + 6, innerHeight - t.offsetHeight - 8); t.style.left = left + "px"; t.style.top = top + "px"; }
+
+function drawTable(ids) {
+  const body = el("tbody");
+  ids.forEach(i => { const n = N[i], go = el("button", { type:"button", textContent:n.title, style:"border:0;background:none;padding:0;text-align:left" });
+    const tr = el("tr", { className:"pick", onclick:() => choose(i) }, el("td", { textContent:n.year || "" }), el("td", {}, go, el("div", { className:"quiet", textContent:who(n) + (n.venue ? ", " + n.venue : "") })),
+      el("td", { textContent:KIND[n.kind] }), el("td", { textContent:REL[n.rel] }), el("td", { textContent:READ[n.read] }), el("td", { textContent:n.finding }), el("td", { className:"n", textContent:n.cited })); body.append(tr); });
+  $("view").replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["Year", "Paper", "Source", "Relevance", "Read", "Finding", "Cited"].map(t => el("th", { textContent:t, scope:"col" })))), body));
+}
+
+function choose(i) {
+  chosen = i; const n = N[i], d = $("detail"); d.scrollTop = 0;
+  const safe = /^https?:/.test(n.url), list = (title, ids) => ids.length ? [el("h3", { textContent:`${title} (${ids.length})` }), el("ul", {}, ...[...ids].sort((a, b) => N[b].rel - N[a].rel || N[b].cited - N[a].cited)
+    .map(j => el("li", {}, el("button", { type:"button", onclick:() => choose(j), title:N[j].title }, who(N[j]), el("span", { className:"quiet", textContent:"  " + N[j].title })))))] : [];
+  const part = (title, text) => text ? [el("h3", { textContent:title }), el("p", { textContent:text })] : [];
+  d.replaceChildren(el("h2", { textContent:n.title }), el("p", { className:"quiet", textContent:[n.authors.slice(0, 4).join(", ") + (n.authors.length > 4 ? " and others" : ""), n.venue, n.year].filter(Boolean).join(". ") }),
+    el("p", {}, el("strong", { textContent:KIND[n.kind] }), ` (${n.detail}). ${READ[n.read]}. Cited ${n.cited} times.`),
+    el("p", {}, ...(safe ? [el("a", { href:n.url, target:"_blank", rel:"noopener", textContent:"Open paper" })] : []), ...(n.file ? ["   ", el("a", { href:n.file.split("/").map(encodeURIComponent).join("/"), target:"_blank", textContent:"Open saved copy" })] : [])),
+    ...part(REL[n.rel] + (n.seed ? ", starting paper" : ""), n.why || " "), ...part("Finding", n.finding), ...part("Limits", n.limits), ...part("Quality", n.quality),
+    ...(n.quote ? [el("h3", { textContent:"Quote" + (n.quoteOk === true ? ", found in the paper" : n.quoteOk === false ? ", NOT found in the paper" : ", not checked") }), el("blockquote", { textContent:n.quote })] : []),
+    ...list("Cites", cites[i]), ...list("Cited by", citedBy[i]));
+  if (!table && $("view").light) $("view").light(i);
+}
+
+function draw() { const ids = visible(); $("mode").textContent = table ? "Show as graph" : "Show as table"; $("mode").setAttribute("aria-pressed", table); $("key").hidden = table;
+  if (table) drawTable(ids); else drawGraph(ids);
+  const c = D.coverage; $("summary").textContent = `Showing ${ids.length} of ${N.length} relevant papers, from ${D.total.toLocaleString("en")} found. Made ${D.made}.` + (c.estimated_total && c.estimated_total > c.useful ? ` Very rough estimate: about ${c.estimated_total} useful papers exist, ${c.useful} are here.` : ""); }
+
+$("question").textContent = D.question;
+Object.keys(KIND).forEach(k => { if (k === "retracted" && !N.some(n => n.kind === k)) return; const s = svg("svg", { width:18, height:18, viewBox:"-9 -9 18 18" }); mark(s, { kind:k, read:"full" }, 5.5); $("key").append(el("span", {}, s, KIND[k])); });
+{ const s = svg("svg", { width:18, height:18, viewBox:"-9 -9 18 18" }); svg("circle", { r:5.5, fill:"none", stroke:"var(--ink2)", "stroke-width":2 }, s); $("key").append(el("span", {}, s, "Hollow: not read in full"));
+  const t = svg("svg", { width:20, height:20, viewBox:"-10 -10 20 20" }); svg("circle", { r:4, fill:"var(--ink2)" }, t); svg("circle", { class:"ring", r:8 }, t); $("key").append(el("span", {}, t, "Ring: starting paper"));
+  $("key").append(el("span", { textContent:"Left to right: year. Larger: cited more. Closer to the middle: more relevant." })); }
+$("detail").append(el("p", { className:"quiet", textContent:"Choose a paper to see its finding, and what it cites." }));
+["find", "rel", "kind", "read"].forEach(id => $(id).addEventListener("input", draw));
+$("mode").addEventListener("click", () => { table = !table; draw(); });
+let wait; addEventListener("resize", () => { clearTimeout(wait); wait = setTimeout(() => { if (!table) draw(); }, 150); });
+draw();
+$("view").scrollLeft = 1e6; // newest papers first; scroll left for older ones
+</script>
+</body>
+</html>

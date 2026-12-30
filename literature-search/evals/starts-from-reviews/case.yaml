@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: starts-from-reviews
+expected_outcome: |
+  A small, checked literature search that starts from existing reviews, labels sources that are not peer reviewed, and leaves a graph a person can open.
