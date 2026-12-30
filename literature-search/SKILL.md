@@ -35,7 +35,17 @@ The labels come from databases and are sometimes wrong. A journal paper is not a
 | Normal | Default | 3 | 2 to 3 |
 | Large | Only if the user asks | up to 10 | until few new papers appear |
 
-If there is no tool for starting agents, do the same steps yourself. `expand` and `fetch` can take several minutes, so run them in the background.
+Running this skill is the request to start these agents. If there is no tool for starting agents, do the same steps yourself.
+
+This skill names Claude models. With other models, use the nearest level, also for the `haiku` and `sonnet` batch files:
+
+| Here | Level | Used for |
+|---|---|---|
+| Opus | the strongest you have | judging, the final answer |
+| Sonnet | middle | searching, hard papers |
+| Haiku | cheap and fast | short, plain papers and abstracts |
+
+Agents start without this conversation. Give each one the full path of the script, the folder, its task and the ground rules above. `expand` and `fetch` can take several minutes, so run them in the background.
 
 ### 1. Set up
 
@@ -142,6 +152,7 @@ Give the user the answer in a few sentences, the counts, and links to `report.md
 
 ## When something fails
 
+- **No network:** `search`, `add`, `expand`, `enrich` and `fetch` need the internet, and some tools block it in their sandbox. Ask for approval to run that command outside the sandbox. If the answer is no, stop and say so. Never fill in papers from memory.
 - **429 or "details failed":** a database is limiting requests, often because several agents use it at once. The script already waits and retries. Repeat a failed search later with `--source s2`, and run `enrich` again. A free Semantic Scholar key in `S2_API_KEY` helps, but isn't needed.
 - **"kept 500" or "there are more":** a heavily cited paper was cut off. Raise `--max` if that paper is central.
 - **Few results:** the field uses other words. Read the keywords of one good paper and search with those.

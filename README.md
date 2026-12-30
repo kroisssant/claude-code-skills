@@ -18,6 +18,8 @@ ln -s "$PWD/claude-code-skills/literature-search" ~/.claude/skills/literature-se
 
 Start a new Claude Code session, then ask for papers on a topic or type `/literature-search`.
 
+**Codex, Antigravity and other agents:** copy the folder into your project and add this line to its `AGENTS.md`: "To find research papers, read `<folder>/SKILL.md` and follow it." The skill says which models to use in place of the Claude ones.
+
 ## literature-search
 
 - **Needs** Python 3.9 or newer. `pdftotext` is optional and helps with some PDFs. No accounts or keys.
