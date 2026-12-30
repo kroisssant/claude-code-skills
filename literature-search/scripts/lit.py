@@ -47,6 +47,7 @@ PREPRINT_DOI = re.compile(r"^10\.(48550|31234|2139|21203|20944|36227|31219|35542
 REVIEW_TITLE = re.compile(r"systematic review|meta-?\s?analy|literature review|scoping review|"
                           r"umbrella review|a review\b|: review\b|review of (the )?(literature|research|evidence|studies)", re.I)
 REVIEWED_TYPES = {"journal-article", "proceedings-article"}
+BROWSER = "may open in a browser: "  # a free copy is listed, but the site refused the script
 RELEVANCE = {0: "off topic", 1: "tangent", 2: "useful", 3: "key"}
 READ_ORDER = ["none", "abstract", "full"]
 
@@ -138,6 +139,12 @@ def parse_id(text):
     return {}
 
 
+def s2_name(ids):
+    """The name Semantic Scholar knows a paper by."""
+    return next((f"{n}:{ids[k].removeprefix('PMC')}" for k, n in (("doi", "DOI"), ("arxiv", "ARXIV"), ("pmid", "PMID"), ("pmcid", "PMCID"))
+                 if ids.get(k)), ids.get("s2"))
+
+
 def main_id(ids):
     for kind in ("doi", "arxiv", "pmid", "pmcid", "s2"):
         if ids.get(kind):
@@ -150,7 +157,7 @@ class Graph:
         self.folder, self.data = Path(folder), data
         self.papers = data["papers"]
         self.links = {tuple(x) for x in data["links"]}
-        self.index = {f"{k}:{v}": key for key, p in self.papers.items() for k, v in p["ids"].items()}
+        self.index = {f"{k}:{v}": key for key, p in self.papers.items() for ids in [*p.get("also", []), p["ids"]] for k, v in ids.items()}
 
     def find(self, ids):
         for k, v in ids.items():
@@ -190,6 +197,50 @@ class Graph:
             elif v and not p.get(k):
                 p[k] = v
         return key
+
+    def merge(self, old, new):
+        """Two records of one paper, such as a preprint and its journal version, become the second one."""
+        a, b = self.papers.pop(old), self.papers[new]
+        b.setdefault("also", []).extend([a["ids"], *a.get("also", [])])
+        for ids in b["also"]:
+            for k, v in ids.items():
+                b["ids"].setdefault(k, v)
+                self.index[f"{k}:{v}"] = new
+        b["found_via"] += [v for v in a["found_via"] if v not in b["found_via"] and v.get("from") != new]
+        b["seed"] = b["seed"] or a["seed"]
+        if (a["relevance"] if a["relevance"] is not None else -1) > (b["relevance"] if b["relevance"] is not None else -1):
+            b["relevance"], b["why"] = a["relevance"], a["why"]
+        if len(a["abstract"]) > len(b["abstract"]):
+            b["abstract"] = a["abstract"]
+        if a["files"] and not b["files"]:
+            b["files"], b["files_from"] = a["files"], f"{old}, an earlier version"
+        if a["note"] and READ_ORDER.index(a["read"]) > READ_ORDER.index(b["read"]):
+            b["note"], b["read"] = a["note"], a["read"]
+        self.links = {(new if x == old else x, new if y == old else y) for x, y in self.links}
+        self.links.discard((new, new))
+
+    def merge_versions(self):
+        """Merge an unreviewed version into the published one: linked by Crossref, or same title and a shared author."""
+        def surnames(p):
+            return {plain(n.split()[-1]) for n in p["authors"] if n.split()}
+
+        by_title, merged = {}, 0
+        for key, p in self.papers.items():
+            if len(plain(p["title"])) >= 25 and evidence(p)[0] in ("study", "review"):
+                by_title.setdefault(plain(p["title"]), key)
+        for key in list(self.papers):
+            p = self.papers[key]
+            if evidence(p)[0] != "lead" or p.get("crossref_type") not in (None, "posted-content"):
+                continue  # a book and a review of that book share a title
+            new = self.find({"doi": p["published_as"]}) if p.get("published_as") else None
+            if not new or new == key:
+                new = by_title.get(plain(p["title"]))
+                if not new or not surnames(p) & surnames(self.papers[new]) or abs((p["year"] or 0) - (self.papers[new]["year"] or 0)) > 4:
+                    continue
+            if self.papers[new]["title"]:
+                self.merge(key, new)
+                merged += 1
+        return merged
 
     def core(self):
         return {k for k, p in self.papers.items() if p["seed"] or (p["relevance"] or 0) >= 2}
@@ -354,10 +405,34 @@ def cmd_search(a):
     print(f"\n{len(keys)} papers, {new} new")
 
 
+def epmc_records(ids_list):
+    """Europe PMC's record for each paper that has a DOI, PubMed or PMC id."""
+    parts = []
+    for ids in ids_list:
+        if ids.get("doi") and not re.search(r'["\\]', ids["doi"]):
+            parts.append(f'DOI:"{ids["doi"]}"')
+        elif ids.get("pmid"):
+            parts.append(f'(EXT_ID:{ids["pmid"]} AND SRC:MED)')
+        elif ids.get("pmcid"):
+            parts.append(f'PMCID:{ids["pmcid"]}')
+    out = []
+    for i in range(0, len(parts), 20):
+        try:
+            url = f"{EPMC}?query={quote(' OR '.join(parts[i:i + 20]))}&format=json&resultType=core&pageSize=60"
+            out += [from_epmc(x) for x in NET.json(url)["resultList"]["result"]]
+        except Exception as e:
+            warn(f"Europe PMC details failed for {len(parts[i:i + 20])} papers ({e})")
+    return out
+
+
 def cmd_add(a):
+    short = {t: ids for t in a.ids for ids in [parse_id(t)] if ids and not ids.get("doi") and (ids.get("pmid") or ids.get("pmcid"))}
+    known = epmc_records(short.values()) if short else []
     with editing(a.folder, "add", ids=a.ids, seed=a.seed) as g:
         for text in a.ids:
             ids = parse_id(text)
+            if text in short:  # most databases need the DOI
+                ids = next((full for full, _ in known if set(ids.items()) & set(full.items())), ids)
             key = g.lookup(text) or g.put(ids, {"how": "hand"})
             if not key:
                 warn(f"not a DOI, arXiv, PubMed or PMC id: {text}")
@@ -373,8 +448,7 @@ def cmd_add(a):
 def neighbours(key, ids, direction, most):
     """Papers this one cites, or that cite it. Two sources, because each has gaps."""
     out, notes = [], []
-    s2id = next((f"{n}:{ids[k]}" for k, n in (("doi", "DOI"), ("arxiv", "ARXIV"), ("pmid", "PMID"), ("pmcid", "PMCID"))
-                 if ids.get(k)), ids.get("s2"))
+    s2id = s2_name(ids)
     what, field = ("references", "citedPaper") if direction == "back" else ("citations", "citingPaper")
     offset = 0
     try:
@@ -448,7 +522,7 @@ def enrich(folder, only_missing=True, top=None):
         names = []
         for k in keys:
             ids = g.papers[k]["ids"]
-            names.append(ids.get("s2") or next(f"{n}:{ids[x]}" for x, n in (("doi", "DOI"), ("arxiv", "ARXIV"), ("pmid", "PMID"), ("pmcid", "PMCID")) if ids.get(x)))
+            names.append(ids.get("s2") or s2_name(ids))
         return keys, NET.json(f"{S2}batch?fields={S2_FIELDS}", {"ids": names})
 
     def crossref_batch(keys):
@@ -470,6 +544,9 @@ def enrich(folder, only_missing=True, top=None):
                 ok.update(keys)
             except Exception as e:
                 warn(f"{name} details failed for one batch ({e}); run `enrich` again later")
+    has_text = {k for (k, x) in s2rows if x and x.get("abstract")} | {g.find(from_crossref(x)[0]) for _, x in crossrows if x.get("abstract")}
+    blank = [k for k in todo if not g.papers[k]["abstract"] and k not in has_text and g.papers[k]["ids"].keys() & {"doi", "pmid", "pmcid"}]
+    extra = epmc_records([g.papers[k]["ids"] for k in blank[:400]])
     with editing(folder, "enrich", papers=len(todo)) as g:
         # Crossref first: its journal names and publication types are more reliable
         for _, x in crossrows:
@@ -483,11 +560,16 @@ def enrich(folder, only_missing=True, top=None):
             if x and key in g.papers:
                 ids, info = from_s2(x)
                 g.put({**ids, **g.papers[key]["ids"]}, **info)
+        for ids, info in extra:
+            if g.find(ids):
+                g.put(ids, **info)
         for k in todo:
             if k in g.papers and k in s2ok and (k in crossok or k not in with_doi):
                 g.papers[k]["checked"] = True
         blank = sum(not g.papers[k]["title"] for k in todo if k in g.papers)
+        merged = g.merge_versions()
     print(f"Details checked for {len(todo)} papers" + (f"; {blank} have no title in any database" if blank else "")
+          + (f"; {merged} preprints merged into their published version" if merged else "")
           + (f"; {left} lower-ranked papers left (run `enrich` for all)" if left > 0 else ""))
 
 
@@ -508,15 +590,22 @@ def linked(g):
     return _LINKED["near"]
 
 
+def term_hits(g, p):
+    """How many of the user's terms appear, with the title counting double. Hyphens and a final s don't matter."""
+    title, body = (re.sub(r"[-\u2010\u2011]", "", x.lower()) for x in (p["title"], p["abstract"]))
+    terms = {re.sub(r"[-\u2010\u2011]", "", t).rstrip("s") for t in g.data["terms"]} - {""}
+    return sum(2 if t in title else t in body for t in terms)
+
+
 def score(g, key, core):
-    """Order for judging, not a verdict: links to useful papers, matching words, citations per year."""
+    """Order for judging, not a verdict: matching words, links to useful papers, citations per year."""
     p = g.papers[key]
     links = len(linked(g).get(key, set()) & core)
-    text = (p["title"] + " " + p["abstract"]).lower()
-    terms = g.data["terms"]
-    words = sum(t in text for t in terms) / len(terms) if terms else 0
+    hits = term_hits(g, p)
+    if g.data["terms"] and not hits:
+        links *= 0.25  # everyone cites the statistics and reporting guides, so links alone prove little
     age = max(1, datetime.date.today().year - (p["year"] or 2000) + 1)
-    return math.log2(1 + links) + 3 * words + 0.5 * math.log10(1 + (p["cited_by"] or 0) / age) + 0.5 * (evidence(p)[0] == "review")
+    return math.log2(1 + links) + min(hits, 6) + 0.5 * math.log10(1 + (p["cited_by"] or 0) / age) + 0.5 * (evidence(p)[0] == "review")
 
 
 def show(g, keys):
@@ -583,6 +672,15 @@ def title_matches(title, text):
     return not words or sum(w in start for w in words) / len(words) >= 0.6
 
 
+def make_text(pdf, txt):
+    if shutil.which("pdftotext"):
+        try:
+            subprocess.run(["pdftotext", "-q", str(pdf), str(txt)], timeout=60, check=False)
+        except subprocess.TimeoutExpired:
+            pass
+    return txt.exists()
+
+
 def fetch_one(folder, p):
     base, why = file_name(p), "no free copy found"
     pdf, txt = folder / "papers/pdf" / (base + ".pdf"), folder / "papers/text" / (base + ".txt")
@@ -604,28 +702,26 @@ def fetch_one(folder, p):
     files = {}
     for ext, url in options:
         site = urllib.parse.urlparse(url).netloc
-        if ext in files or NET.refusals[site] >= 4:
+        if ext in files:
+            continue
+        if NET.refusals[site] >= 4:
+            why = f"{BROWSER}{url}"
             continue
         try:
             body = NET.get(url, tries=2, headers={"Accept": "application/pdf,text/plain"})
         except Exception as e:
             NET.refusals[site] += 1  # the site says no: respect it, and stop asking after a few
-            why = f"{site}: {str(e)[:60]}"
+            why = f"{BROWSER}{url}"
             continue
         if ext == "pdf" and not body[:1024].lstrip().startswith(b"%PDF"):
             NET.refusals[site] += 1
-            why = f"{site}: did not return a PDF"
+            why = f"{BROWSER}{url}"
             continue
         target = pdf if ext == "pdf" else txt
         target.write_bytes(body)
         files[ext] = target
-    if "pdf" in files and "txt" not in files and shutil.which("pdftotext"):
-        try:
-            subprocess.run(["pdftotext", "-q", str(pdf), str(txt)], timeout=60, check=False)
-        except subprocess.TimeoutExpired:
-            pass
-        if txt.exists():
-            files["txt"] = txt
+    if "pdf" in files and "txt" not in files and make_text(pdf, txt):
+        files["txt"] = txt
     if "txt" in files:
         text = txt.read_text(encoding="utf-8", errors="ignore")
         if len(text.strip()) < 1500:  # a scan without a text layer
@@ -643,6 +739,12 @@ def cmd_fetch(a):
     for d in ("papers/pdf", "papers/text"):
         (folder / d).mkdir(parents=True, exist_ok=True)
     g = load(folder)
+    extra = epmc_records([p["ids"] for p in g.papers.values() if (p["relevance"] or 0) >= 2 and not p["abstract"]])
+    if extra:
+        with editing(folder, "abstracts", found=len(extra)) as g:
+            for ids, info in extra:
+                if g.find(ids):
+                    g.put(ids, **info)
     core = g.core()
     keys = [k for k, p in g.papers.items() if (p["relevance"] or 0) >= a.min_relevance and not p["files"] and evidence(p)[0] != "retracted"]
     keys = sorted(keys, key=lambda k: -score(g, k, core))[:a.top]
@@ -652,9 +754,43 @@ def cmd_fetch(a):
         for k, (files, why) in zip(keys, got):
             g.papers[k]["files"] = files
             g.papers[k]["no_file"] = why
-    print(f"{sum(bool(f) for f, _ in got)} of {len(keys)} papers have a free full text")
-    for why, n in Counter(w for _, w in got if w).most_common(8):
+    print(f"{sum(bool(f) for f, _ in got)} of {len(keys)} papers downloaded")
+    for why, n in Counter(w for _, w in got if w and not w.startswith(BROWSER)).most_common(8):
         print(f"  {n:4}  {why}")
+    refused = [(k, w) for k, (_, w) in zip(keys, got) if w.startswith(BROWSER)]
+    if refused:
+        print(f"  {len(refused):4}  listed as free, but the site refused the script. The user can open them in a browser, then use `attach`:")
+        for k, w in refused[:15]:
+            print(f"        {k}  {w.removeprefix(BROWSER)}")
+
+
+def cmd_attach(a):
+    """Add a PDF or text file that a person downloaded."""
+    folder, source = Path(a.folder), Path(a.file)
+    key = load(folder).lookup(a.id)
+    if not key:
+        sys.exit(f"{a.id} is not in the graph. Run `add` first.")
+    for d in ("papers/pdf", "papers/text"):
+        (folder / d).mkdir(parents=True, exist_ok=True)
+    body = source.read_bytes()
+    with editing(folder, "attach", id=key) as g:
+        p = g.papers[key]
+        pdf, txt = folder / "papers/pdf" / (file_name(p) + ".pdf"), folder / "papers/text" / (file_name(p) + ".txt")
+        files = {}
+        if body[:1024].lstrip().startswith(b"%PDF"):
+            pdf.write_bytes(body)
+            files["pdf"] = pdf
+            if make_text(pdf, txt):
+                files["txt"] = txt
+        else:
+            txt.write_bytes(body)
+            files["txt"] = txt
+        if "txt" in files and not a.force and not title_matches(p["title"], txt.read_text(encoding="utf-8", errors="ignore")):
+            for f in files.values():
+                f.unlink()
+            sys.exit(f"Refused: the title of {key} is not in this file. If it really is that paper, repeat with --force.")
+        p["files"], p["no_file"] = {k: str(v.relative_to(folder)) for k, v in files.items()}, ""
+    print(f"Attached to {key}: {', '.join(files)}")
 
 
 def cmd_queue(a):
@@ -662,11 +798,13 @@ def cmd_queue(a):
     folder = Path(a.folder)
     g = load(folder)
     core = g.core()
-    groups = {"haiku": [], "sonnet": []}
+    groups, nothing = {"haiku": [], "sonnet": []}, []
     for k in sorted(core, key=lambda k: (-(g.papers[k]["relevance"] or 0), -score(g, k, core))):
         p, kind = g.papers[k], evidence(g.papers[k])[0]
         text, pdf = p["files"].get("txt"), p["files"].get("pdf")
         have = "full" if text or pdf else "abstract" if p["abstract"] else "none"
+        if have == "none" and kind != "retracted":
+            nothing.append(k)
         again = a.retry and p["note"] and (not p["note"].get("confident", True) or p["note"].get("quote_found") is False)
         if have == "none" or kind == "retracted" or (READ_ORDER.index(p["read"]) >= READ_ORDER.index(have) and not again):
             continue
@@ -691,6 +829,11 @@ def cmd_queue(a):
             print(f"{model:7} {len(part):3} papers ({part[0]['have']})  {(folder / 'batches' / name).resolve()}")
     if not any(groups.values()):
         print("Nothing left to read.")
+    if nothing:
+        print(f"\nNOT in any batch, because there is no abstract and no text ({len(nothing)}). List the important ones in the report as unread:")
+        for k in nothing:
+            p = g.papers[k]
+            print(f"  {RELEVANCE.get(p['relevance'], '')}: {k}  {p['title'][:80]}  {p.get('no_file') or ''}")
 
 
 def plain(text):
@@ -698,10 +841,44 @@ def plain(text):
     return re.sub(r"[\W_]+", "", text.lower())
 
 
+SMALL = {w: n for n, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+                                    "fifteen sixteen seventeen eighteen nineteen".split())}
+SMALL.update({w: 10 * n for n, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)})
+
+
+def spelled_numbers(text):
+    """'One hundred and fifteen students' gives 115, and also 1 and 15."""
+    found, total, last = set(), 0, None
+    for w in re.findall(r"[a-z]+|[^a-z\s-]", text.lower()) + ["."]:
+        if w in SMALL:
+            n = SMALL[w]
+            joins = last == "hundred" or (last == "tens" and 0 < n < 10)
+            total = total + n if joins else n
+            last = "tens" if n >= 20 else "unit"
+            found |= {str(n), str(total)}
+        elif w == "hundred" and last:
+            total, last = total * 100, "hundred"
+            found.add(str(total))
+        elif not (w == "and" and last == "hundred"):
+            last = None
+    return found
+
+
+def missing_numbers(finding, source):
+    """Numbers in a summary that its paper doesn't contain. Catches slips and inventions, not misreadings."""
+    def tidy(text):
+        text = unicodedata.normalize("NFKC", text).replace("\u00b7", ".").replace("\u2212", "-")
+        return re.sub(r"(?<=\d)[,\u2009\u202f ](?=\d{3}\b)", "", text)
+
+    have = {x.lstrip("0") for x in re.findall(r"\d*\.?\d+", tidy(source))}
+    have |= spelled_numbers(source)
+    return [x for x in dict.fromkeys(re.findall(r"\d*\.?\d+", tidy(finding))) if x.lstrip("0") not in have and x.lstrip("0")]
+
+
 def cmd_notes(a):
     folder, count = Path(a.folder), Counter()
     files = [Path(f) for f in a.files] or sorted((folder / "notes").glob("*.json"))
-    rows = []
+    rows, differ = [], []
     for f in files:
         try:
             rows += json.loads(f.read_text(encoding="utf-8"))
@@ -718,20 +895,27 @@ def cmd_notes(a):
             if level == "full" and not p["files"]:
                 level = "abstract"
             source = p["abstract"]
-            if level == "full" and p["files"].get("txt"):
+            if p["files"].get("txt"):
                 source += " " + (folder / p["files"]["txt"]).read_text(encoding="utf-8", errors="ignore")
             said = plain(x.get("quote") or "")
             checkable = level == "abstract" or "txt" in p["files"]
             x["quote_found"] = (len(said) >= 20 and said in plain(source)) if checkable else None
+            wrong = missing_numbers(f"{x.get('finding', '')} {x.get('sample', '')}", f"{p['title']} {source}") if checkable else []
+            x["numbers_missing"] = wrong
             if p["note"] and READ_ORDER.index(p["read"]) > READ_ORDER.index(level):
                 continue
             p["note"], p["read"] = {k: v for k, v in x.items() if k not in ("id", "read")}, level
-            if x.get("relevance") in RELEVANCE:
+            if p["relevance"] is None and x.get("relevance") in RELEVANCE:
                 p["relevance"] = x["relevance"]
+            elif x.get("relevance") in RELEVANCE and x["relevance"] != p["relevance"]:
+                differ.append(f"  {key}: judged {p['relevance']}, reader says {x['relevance']}")
             count["read " + level] += 1
             if x["quote_found"] is False:
                 count["quote NOT found in the paper"] += 1
                 warn(f"quote not found in the paper: {key}")
+            if wrong:
+                count["has numbers to look at"] += 1
+                warn(f"look at {key}: {', '.join(wrong)} not found in the paper. Calculated, from another paper, or wrong?")
             if not x.get("confident", True):
                 count["reader was unsure"] += 1
             for lead in x.get("follow") or []:
@@ -740,6 +924,9 @@ def cmd_notes(a):
                     g.links.add((key, other))
                     count["new papers to follow"] += 1
     print(dict(count))
+    if differ:
+        print("Readers saw the relevance differently. Your judgement was kept; use `judge` to change it:")
+        print("\n".join(differ))
 
 
 def coverage(g):
@@ -748,7 +935,9 @@ def coverage(g):
     a = [any(v["how"] == "search" for v in p["found_via"]) for p in good]
     b = [any(v["how"] in ("cites", "cited by") for v in p["found_via"]) for p in good]
     both = sum(x and y for x, y in zip(a, b))
-    total = (sum(a) + 1) * (sum(b) + 1) / (both + 1) - 1 if both >= 5 else None
+    # when one search holds nearly everything, the formula just returns what was found
+    usable = both >= 5 and min(sum(a), sum(b)) - both >= 5
+    total = (sum(a) + 1) * (sum(b) + 1) / (both + 1) - 1 if usable else None
     return dict(useful=len(good), by_search=sum(a), by_citations=sum(b), by_both=both, estimated_total=round(total) if total else None)
 
 
@@ -761,28 +950,53 @@ def cmd_status(a):
     print("Judged:  ", {RELEVANCE.get(k, "not judged"): v for k, v in Counter(p["relevance"] for p in papers).items()})
     print("Useful, by source type:", dict(Counter(evidence(p)[0] for p in good)))
     print("Useful, by how much was read:", dict(Counter(p["read"] for p in good)))
-    print("Useful, with a free full text:", sum(bool(p["files"]) for p in good))
+    tried = any(x["did"] == "fetch" for x in g.data["log"])
+    print("Useful, full text downloaded:", sum(bool(p["files"]) for p in good) if tried else "not tried yet, run `fetch`")
     c = coverage(g)
     print(f"Found by keywords {c['by_search']}, by citations {c['by_citations']}, by both {c['by_both']}")
     if c["estimated_total"]:
         print(f"Coverage: {c['useful']} useful papers found, very roughly {max(c['estimated_total'], c['useful'])} exist. "
-              "The two searches are not independent, so the real number is probably higher.")
+              "It can't see papers that both searches missed or that nobody judged, so the real number is probably higher.")
     else:
-        print("Coverage: too little overlap between the two searches to estimate how many papers exist.")
+        print("Coverage: can't be estimated, because the two searches found too few papers separately or together. Don't claim completeness.")
+
+
+def label_slip(label, p):
+    """A link such as [Smith 2019](doi) with the wrong name or year."""
+    m = re.match(r"\W*([^\W\d_][\w'\u2019\-]+)(?:,? (?:et al\.?|(?:&|and) [^\W\d_][\w'\u2019\-]+))?,? \(?((?:19|20)\d\d)[a-z]?\)?\W*$", label)
+    if not m:
+        return None
+    name, year = plain_name(m[1]), int(m[2])
+    if p["authors"] and name not in {plain_name(part) for a in p["authors"] for part in [a, *re.split(r"[\s]+", a)]}:
+        return f'the report calls it "{label}", but the first author is {p["authors"][0]}'
+    if p["year"] and abs(p["year"] - year) > 1:
+        return f'the report calls it "{label}", but it is from {p["year"]}'
+    return None
+
+
+def plain_name(text):
+    return re.sub(r"[^a-z]", "", unicodedata.normalize("NFKD", text).lower())
 
 
 def cmd_check(a):
     """Check a written report against the graph."""
-    g, bad, seen = load(a.folder), 0, set()
+    g, bad, seen, heading = load(a.folder), 0, set(), ""
+    unread_ok = re.compile(r"\bnot (?:been )?read\b|\bunread\b|n['\u2019]t (?:be )?(?:read|get|open)|read (?:these|them) yourself|no free copy|library access|could not (?:be )?read", re.I)
     for block in re.split(r"\n\s*\n|\n(?=\s*[-*|]|\s*\d+\.)", Path(a.report).read_text(encoding="utf-8")):
+        heading = next(iter(re.findall(r"^#+ .*|^\*\*[^*]+\*\*:?\s*$", block, re.M)[-1:]), heading)
         for text in re.findall(r"10\.\d{4,9}/[^\s\"<>\]|]+|arxiv\.org/(?:abs|pdf)/[\w.\-/]+", block, re.I):
+            label = re.search(r"\[([^\]\[]+)\]\([^()\s]*" + re.escape(text.rstrip(").,;")), block)
             while text[-1] in ".,;:*'" or (text[-1] == ")" and text.count(")") > text.count("(")):
                 text = text[:-1]
             key = g.lookup(text)
+            p = g.papers.get(key) if key else None
+            slip = label_slip(label[1], p) if label and p else None
+            if slip:
+                bad += 1
+                print(f"PROBLEM  {key}: {slip}")
             if key in seen:
                 continue
             seen.add(key or text)
-            p = g.papers.get(key) if key else None
             problem = None
             if not p:
                 problem = "not in the graph"
@@ -792,10 +1006,12 @@ def cmd_check(a):
                     problem = "RETRACTED, and the report does not say so"
                 elif kind == "lead" and not re.search(r"preprint|not (been )?peer|unreviewed|\blead\b|thesis|dissertation|report|book", block, re.I):
                     problem = f"not peer reviewed ({why}), and the report does not say so"
-                elif p["read"] == "none":
-                    problem = "cited but never read"
+                elif p["read"] == "none" and not unread_ok.search(heading + " " + block):
+                    problem = "cited but never read, and the report does not say so"
                 elif (p["note"] or {}).get("quote_found") is False:
                     problem = "its summary has a quote that is not in the paper"
+                elif (p["note"] or {}).get("numbers_missing"):
+                    print(f"LOOK     {key}: its summary has {', '.join(p['note']['numbers_missing'])}, which the paper doesn't contain in that form")
             if problem:
                 bad += 1
                 print(f"PROBLEM  {key or text}: {problem}")
@@ -811,12 +1027,12 @@ def cmd_export(a):
     with open(folder / "papers.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["relevance", "source_type", "source_detail", "title", "first_author", "year", "venue", "cited_by", "read", "finding",
-                    "quality", "limits", "links_to_useful_papers", "file", "link", "id"])
+                    "quality", "limits", "links_to_useful_papers", "file", "no_file_because", "link", "id"])
         for k in keys:
             p, n = g.papers[k], g.papers[k]["note"] or {}
             row = [RELEVANCE.get(p["relevance"], "not judged"), *evidence(p), p["title"], (p["authors"] or [""])[0], p["year"], p["venue"],
                    p["cited_by"], p["read"], n.get("finding", ""), n.get("quality", ""), n.get("limits", ""), len(near.get(k, set()) & core),
-                   p["files"].get("pdf") or p["files"].get("txt") or "", url_of(p), k]
+                   p["files"].get("pdf") or p["files"].get("txt") or "", "" if p["files"] else p.get("no_file", ""), url_of(p), k]
             # a leading = + - @ would run as a formula in a spreadsheet
             w.writerow(["'" + c if isinstance(c, str) and c[:1] in "=+-@" else c for c in row])
     with open(folder / "graph.graphml", "w", encoding="utf-8") as f:
@@ -900,10 +1116,14 @@ def main():
     s = command("fetch", cmd_fetch, "download free, legal full texts of useful papers")
     s.add_argument("--min-relevance", type=int, default=2)
     s.add_argument("--top", type=int, default=150)
+    s = command("attach", cmd_attach, "add a PDF or text file that a person downloaded")
+    s.add_argument("id")
+    s.add_argument("file")
+    s.add_argument("--force", action="store_true", help="accept a file in which the title was not found")
     s = command("queue", cmd_queue, "split unread papers into batches for Haiku and Sonnet readers")
     s.add_argument("--size", type=int, default=5, help="full papers per batch")
     s.add_argument("--retry", action="store_true", help="also give Sonnet the notes that were unsure or had a wrong quote")
-    s = command("notes", cmd_notes, "import reader notes and check their quotes against the papers")
+    s = command("notes", cmd_notes, "import reader notes and check their quotes and numbers against the papers")
     s.add_argument("files", nargs="*")
     command("status", cmd_status, "counts, and a rough estimate of coverage")
     s = command("check", cmd_check, "check the papers a report cites")
